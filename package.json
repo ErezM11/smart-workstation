@@ -1,0 +1,26 @@
+{
+  "name": "smart-workstation",
+  "productName": "Smart Workstation",
+  "version": "0.5.5",
+  "private": true,
+  "engines": { "node": ">=22.12.0" },
+  "main": "src/main.cjs",
+  "scripts": {
+    "setup:models": "node scripts/prepare-models.mjs",
+    "setup:electron": "install-electron",
+    "build": "node scripts/build.mjs",
+    "start": "npm run build && electron .",
+    "package:win": "npm run build && node scripts/package-windows.mjs",
+    "test": "node --test test/core.test.cjs",
+    "test:models": "node --test test/models.test.mjs"
+  },
+  "devDependencies": {
+    "@electron/asar": "3.4.1",
+    "electron": "45.8.2",
+    "esbuild": "0.25.12",
+    "onnxruntime-web": "1.23.2",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "resedit": "2.0.3"
+  }
+}

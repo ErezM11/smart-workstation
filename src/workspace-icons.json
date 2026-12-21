@@ -1,0 +1,10 @@
+{
+  "work": { "label": "Work" },
+  "gaming": { "label": "Gaming" },
+  "personal": { "label": "Personal" },
+  "code": { "label": "Code" },
+  "music": { "label": "Music" },
+  "book": { "label": "Reading" },
+  "creative": { "label": "Creative" },
+  "star": { "label": "Star" }
+}
