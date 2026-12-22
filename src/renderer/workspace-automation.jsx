@@ -9,7 +9,7 @@ function MonitorSelect({ value, onChange, displays, builtIn = false }) {
   return <select value={value} onChange={(event) => onChange(event.target.value)}>
     {builtIn && <option value="built-in">Built-in panel (Windows brightness)</option>}
     <option value="primary">Current primary display</option>
-    {!known && <option value={value}>{value} (saved display)</option>}
+    {!known && <option value={value}>Saved display — reselect if unavailable</option>}
     {displays.map(({ id, label }) => <option value={id} key={id}>{label}</option>)}
   </select>;
 }

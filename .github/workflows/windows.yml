@@ -1,0 +1,36 @@
+name: Windows build and tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run setup:electron
+      - run: npm run setup:models
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:models
+      - name: Electron integration tests
+        shell: pwsh
+        run: |
+          $fixture = '.cache/security-fixture'
+          $saved = "$fixture/opt-in.profile.json"
+          node node_modules/electron/cli.js --use-fake-device-for-media-stream test/windows-security.cjs $fixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node node_modules/electron/cli.js --use-fake-device-for-media-stream test/windows-security.cjs .cache/security-restart $saved
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node node_modules/electron/cli.js --use-fake-device-for-media-stream test/windows-security.cjs .cache/security-recovery $saved recover

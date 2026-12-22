@@ -44,7 +44,8 @@ function level(value, label) {
 }
 
 function displayId(value, builtIn = false) {
-  if (value === 'primary' || (builtIn && value === 'built-in') || (typeof value === 'string' && /^\\\\\.\\DISPLAY\d+$/u.test(value))) return value;
+  if (value === 'primary' || (builtIn && value === 'built-in') || (typeof value === 'string'
+    && (/^\\\\\.\\DISPLAY\d+$/u.test(value) || /^monitor:[a-z0-9\\?#_&{}.\-]{1,128}$/iu.test(value)))) return value;
   throw new Error('Choose a display for this action.');
 }
 

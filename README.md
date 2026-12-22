@@ -6,6 +6,7 @@ Smart Workstation is a Windows desktop app that opens a saved set of apps, websi
 
 - Open approved Windows apps, websites, and VS Code projects from a workspace.
 - Reuse running apps, place windows across displays, and set volume or brightness where hardware supports it.
+- Replace an app that moved after an update and keep its saved window position.
 - Keep separate local profiles and choose a profile manually or through opt-in face recognition.
 - Run from the Windows system tray and optionally open at Windows sign-in.
 
@@ -23,7 +24,7 @@ After a local match, the camera closes and the dashboard shows the matched profi
 
 ## Privacy and security
 
-The camera opens on request or when startup recognition is enabled. Frames are processed in memory, and Windows DPAPI protects saved face templates and workspace settings at rest. You can remove an enrollment or delete the full local profile. Face matching is for personalization. Anyone using the same Windows account can choose a profile manually, and the app has no liveness detection. First-time setup downloads dependencies and models. Recognition works offline afterward, and websites or apps you open use their normal network connections.
+The camera opens on request or when startup recognition is enabled. Frames are processed in memory, and Windows DPAPI protects saved face templates, workspace settings, and the local recovery copy. You can remove an enrollment or delete the full local profile. Face matching is for personalization. Anyone using the same Windows account can choose a profile manually, and the app has no liveness detection. First-time setup downloads dependencies and models. Recognition works offline afterward, and websites or apps you open use their normal network connections.
 
 ## Run on Windows
 
@@ -36,7 +37,7 @@ npm run setup:models
 npm start
 ```
 
-A webcam is optional. Choose **Continue manually** to try the app without enrolling. See the [developer guide](docs/development.md) for testing, troubleshooting, and packaging.
+A webcam is optional. Choose **Continue manually** to try the app without enrolling. See the [developer guide](docs/development.md) for testing, hardware limitations, and packaging.
 
 ## AI-assisted development
 

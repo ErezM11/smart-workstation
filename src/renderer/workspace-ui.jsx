@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import icons from '../workspace-icons.json';
 import { Dialog } from './dialog.jsx';
 import { WorkspaceAutomation } from './workspace-automation.jsx';
@@ -58,13 +58,26 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
   const [picking, setPicking] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState('');
+  const [editId, setEditId] = useState();
   const ipc = window.workstation;
 
+  useEffect(() => {
+    let closed = false;
+    const editing = ipc.beginWorkspaceEdit(profileId);
+    editing.then((id) => { if (!closed) setEditId(id); })
+      .catch((failure) => { if (!closed) setError(failure.message); });
+    return () => {
+      closed = true;
+      void editing.then((id) => ipc.endWorkspaceEdit(id)).catch(() => {});
+    };
+  }, [ipc, profileId]);
+
   async function pick(picker, apply) {
+    if (!editId) return;
     setError('');
     setPicking(true);
     try {
-      apply(await picker());
+      apply(await picker(editId));
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -77,6 +90,18 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
       const paths = [...new Map([...applications, ...selected].map((path) => [path.toLowerCase(), path])).values()];
       if (paths.length > 20) throw new Error('Choose up to 20 applications per workspace.');
       setApplications(paths);
+    });
+  }
+
+  function replaceApplication(path) {
+    void pick((id) => ipc.chooseApplications(id, true), ([replacement]) => {
+      if (!replacement) return;
+      if (applications.some((item) => item !== path && item.toLowerCase() === replacement.toLowerCase())) {
+        throw new Error('This application is already in the workspace.');
+      }
+      setApplications((items) => items.map((item) => item === path ? replacement : item));
+      setAutomation((current) => ({ ...current, windows: current.windows?.map((rule) =>
+        rule.application === path ? { ...rule, application: replacement } : rule) }));
     });
   }
 
@@ -94,9 +119,9 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
 
   function save(event) {
     event.preventDefault();
-    if (busy || picking || confirmDelete) return;
+    if (!editId || busy || picking || confirmDelete) return;
     void commit(() => ipc.saveWorkspace(profileId, { id: workspace?.id, name, icon, applications, automation,
-      urls: urls.split(/\r?\n/u).map((url) => url.trim()).filter(Boolean) }));
+      urls: urls.split(/\r?\n/u).map((url) => url.trim()).filter(Boolean) }, editId));
   }
 
   return (
@@ -114,15 +139,18 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
         </fieldset>
         <div className="action-field">
           <div className="field-heading"><h3>Applications</h3>
-            <button type="button" className="button secondary compact" onClick={choose} disabled={busy || picking}>Add applications</button>
+            <button type="button" className="button secondary compact" onClick={choose} disabled={!editId || busy || picking}>Add applications</button>
           </div>
           {applications.length === 0 && <p className="muted">Choose the Windows executables this workspace should open.</p>}
           <ul className="app-list">{applications.map((path) => (
-            <li key={path}><span title={path}>{filename(path)}</span><button type="button" disabled={busy || picking} className="icon-button" aria-label={`Remove ${filename(path)}`}
+            <li key={path}><span title={path}>{filename(path)}</span><div className="app-list-actions">
+              <button type="button" disabled={!editId || busy || picking} className="button secondary compact"
+                aria-label={`Replace ${filename(path)}`} onClick={() => replaceApplication(path)}>Replace</button>
+              <button type="button" disabled={busy || picking} className="icon-button" aria-label={`Remove ${filename(path)}`}
               onClick={() => {
                 setApplications((items) => items.filter((item) => item !== path));
                 setAutomation((current) => ({ ...current, windows: current.windows?.filter((rule) => rule.application !== path) }));
-              }}>×</button></li>
+              }}>×</button></div></li>
           ))}</ul>
         </div>
         <label className="field">Websites
@@ -133,7 +161,7 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
           <input type="checkbox" checked={automation.allowHttp === true} disabled={busy || picking || confirmDelete}
             onChange={(event) => setAutomation({ ...automation, allowHttp: event.target.checked })} /> Allow unencrypted HTTP websites in this workspace
         </span></label>
-        <WorkspaceAutomation value={automation} onChange={setAutomation} applications={applications} pick={pick} disabled={busy || picking || confirmDelete} />
+        <WorkspaceAutomation value={automation} onChange={setAutomation} applications={applications} pick={pick} disabled={!editId || busy || picking || confirmDelete} />
         {error && <p className="error" role="alert">{error}</p>}
         {confirmDelete ? <div className="delete-confirm">
           <p>Delete {workspace.name}?</p>
@@ -144,7 +172,7 @@ export function WorkspaceEditor({ profileId, workspace, onClose }) {
         </div> : <div className="dialog-actions editor-actions">
           {workspace && <button type="button" className="button text-danger" disabled={busy || picking} onClick={() => setConfirmDelete(true)}>Delete workspace</button>}
           <button type="button" className="button secondary" disabled={busy || picking} onClick={onClose}>Cancel</button>
-          <button type="submit" className="button primary" disabled={busy || picking || !name.trim()}>{busy ? 'Saving…' : 'Save workspace'}</button>
+          <button type="submit" className="button primary" disabled={!editId || busy || picking || !name.trim()}>{busy ? 'Saving…' : 'Save workspace'}</button>
         </div>}
       </form>
     </Dialog>

@@ -1,5 +1,5 @@
 const { randomUUID } = require('node:crypto');
-const { lstat, readdir, unlink } = require('node:fs/promises');
+const { lstat, readFile, readdir, unlink } = require('node:fs/promises');
 const { basename, dirname, join } = require('node:path');
 const { readJson, writeJson } = require('./local-json.cjs');
 const { validSamples } = require('./recognition.cjs');
@@ -14,6 +14,8 @@ function newProfile(displayName = '', legacyExecutable) {
 }
 
 function profileStore(path, legacySettingsPath, encryption) {
+  const backupPath = `${path}.backup`;
+  const localFilenames = new Set([basename(path), basename(legacySettingsPath)]);
   async function readFace(ciphertext) {
     if (ciphertext === undefined) return {};
     try {
@@ -32,7 +34,40 @@ function profileStore(path, legacySettingsPath, encryption) {
       ({ id, displayName, workspaces, ciphertext, automaticRecognition: automaticRecognition === true, approvals })));
     const ciphertext = await encryption.encryptStringAsync(plaintext);
     if ((await encryption.decryptStringAsync(ciphertext)).result !== plaintext) throw new Error('Encrypted profile verification failed.');
-    await writeJson(path, { version: VERSION, ciphertext: ciphertext.toString('base64') });
+    const record = { version: VERSION, ciphertext: ciphertext.toString('base64') };
+    // Keep a mirror of the latest save so an older backup cannot restore deleted faces.
+    await writeJson(backupPath, record);
+    try {
+      await writeJson(path, record);
+    } catch (error) {
+      await unlink(backupPath).catch(() => {});
+      throw error;
+    }
+  }
+
+  async function decodeProfiles(record, allowPartial = false) {
+    const entries = record.version === VERSION
+      ? JSON.parse((await encryption.decryptStringAsync(Buffer.from(record.ciphertext, 'base64'))).result)
+      : record.profiles;
+    if (!Array.isArray(entries)) throw new Error('Invalid local profile list.');
+    const ids = new Set();
+    const profiles = [];
+    for (const entry of entries) {
+      try {
+        if (typeof entry?.id !== 'string' || !entry.id || ids.has(entry.id)
+          || (entry.ciphertext !== undefined && typeof entry.ciphertext !== 'string')) {
+          throw new Error('Invalid local profile data.');
+        }
+        const { displayName, workspaces } = parseSettings({ version: 1, displayName: entry.displayName, workspaces: entry.workspaces });
+        const { ciphertext, samples, faceError: error } = await readFace(entry.ciphertext);
+        ids.add(entry.id);
+        profiles.push({ id: entry.id, displayName, workspaces, ciphertext, samples, faceError: error,
+          automaticRecognition: entry.automaticRecognition === true, approvals: record.version === VERSION ? entry.approvals : undefined });
+      } catch (error) {
+        if (!allowPartial) throw error;
+      }
+    }
+    return profiles;
   }
 
   async function cleanLegacy() {
@@ -40,11 +75,22 @@ function profileStore(path, legacySettingsPath, encryption) {
       if (error.code !== 'ENOENT') throw error;
     });
     if (info?.isFile()) {
-      const valid = await readJson(legacySettingsPath).then(parseSettings).then(() => true, () => false);
+      const legacy = await readJson(legacySettingsPath).catch((error) => {
+        if (!(error instanceof SyntaxError)) throw error;
+      });
+      let valid = false;
+      try {
+        if (legacy !== undefined) {
+          parseSettings(legacy);
+          valid = true;
+        }
+      } catch {
+        // Only remove recognized legacy settings.
+      }
       if (valid) await unlink(legacySettingsPath);
     }
     const directory = dirname(path);
-    const names = new Set([basename(path), basename(legacySettingsPath)]);
+    const names = new Set([...localFilenames, basename(backupPath)]);
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const match = /^(.*)\.[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.tmp$/u.exec(entry.name);
       if (entry.isFile() && match && names.has(match[1])) await unlink(join(directory, entry.name));
@@ -52,30 +98,59 @@ function profileStore(path, legacySettingsPath, encryption) {
   }
 
   return {
+    async loadBackup() {
+      const record = await readJson(backupPath);
+      if (record?.version !== VERSION) return undefined;
+      return decodeProfiles(record);
+    },
+
+    async loadReadableProfiles() {
+      const record = await readJson(path);
+      if ([3, VERSION].includes(record?.version)) return decodeProfiles(record, true);
+      return [];
+    },
+
+    async recover(profiles) {
+      if (!await encryption.isAsyncEncryptionAvailable()) throw new Error('Windows profile encryption is unavailable.');
+      const suffix = `.recovery-${randomUUID()}`;
+      for (const file of [path, legacySettingsPath]) {
+        const info = await lstat(file).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (!info?.isFile()) continue;
+        const original = await readFile(file);
+        const ciphertext = await encryption.encryptStringAsync(original.toString('base64'));
+        await writeJson(file + suffix, { ciphertext: ciphertext.toString('base64') });
+      }
+      await save(profiles);
+      await cleanLegacy().catch(() => {});
+      return profiles;
+    },
+
+    async removeRecoveryArchives() {
+      await cleanLegacy().catch(() => {
+        throw new Error('Smart Workstation could not remove an older local data file. Close any app using it and retry deletion.');
+      });
+      const directory = dirname(path);
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const match = /^(.*)\.recovery-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u.exec(entry.name);
+        if (entry.isFile() && match && localFilenames.has(match[1])) await unlink(join(directory, entry.name));
+      }
+    },
+
     async load() {
       const record = await readJson(path);
       if ([3, VERSION].includes(record?.version)) {
-        const entries = record.version === VERSION
-          ? JSON.parse((await encryption.decryptStringAsync(Buffer.from(record.ciphertext, 'base64'))).result)
-          : record.profiles;
-        if (!Array.isArray(entries)) throw new Error('Invalid local profile list.');
-        const ids = new Set();
-        const profiles = await Promise.all(entries.map(async (entry) => {
-          if (typeof entry?.id !== 'string' || !entry.id || ids.has(entry.id)
-            || (entry.ciphertext !== undefined && typeof entry.ciphertext !== 'string')) {
-            throw new Error('Invalid local profile data.');
-          }
-          ids.add(entry.id);
-          const { displayName, workspaces } = parseSettings({ version: 1, displayName: entry.displayName, workspaces: entry.workspaces });
-          const { ciphertext, samples, faceError: error } = await readFace(entry.ciphertext);
-          return { id: entry.id, displayName, workspaces, ciphertext, samples, faceError: error,
-            automaticRecognition: entry.automaticRecognition === true, approvals: record.version === VERSION ? entry.approvals : undefined };
-        }));
+        const profiles = await decodeProfiles(record);
         if (record.version !== VERSION) await save(profiles);
-        await cleanLegacy();
+        else if (!profiles.some(({ faceError }) => faceError)) await writeJson(backupPath, record).catch(() => {});
+        await cleanLegacy().catch(() => {});
         return profiles;
       }
 
+      if (record === undefined && await lstat(backupPath).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      })) throw new Error('The profile file is missing.');
       if (record !== undefined && (![1, 2].includes(record?.version) || typeof record.ciphertext !== 'string')) {
         throw new Error('Unsupported local profile file.');
       }
@@ -92,7 +167,7 @@ function profileStore(path, legacySettingsPath, encryption) {
       }
       const profiles = [{ ...original, ...enrollment }];
       await save(profiles);
-      await cleanLegacy();
+      await cleanLegacy().catch(() => {});
       return profiles;
     },
 

@@ -10,13 +10,14 @@ export function startCamera(video, { observe, status }) {
   let lastFreshFrame = performance.now();
 
   function stop() {
-    if (stopped) return opening;
+    if (stopped) return stream ? undefined : opening;
     stopped = true;
     clearTimeout(timer);
     stream?.getTracks().forEach((track) => track.stop());
     video.srcObject = null;
     worker.terminate();
-    return opening;
+    // Once tracks exist, releasing them does not depend on the preview starting.
+    return stream ? undefined : opening;
   }
 
   function fail(kind) {

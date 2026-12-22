@@ -36,6 +36,17 @@ bool samePath(const std::wstring& left, const std::wstring& right) {
     return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
+bool inSession(DWORD pid, DWORD session) {
+    DWORD processSession = 0;
+    return ProcessIdToSessionId(pid, &processSession) && processSession == session;
+}
+
+DWORD currentSession() {
+    DWORD session = 0;
+    require(ProcessIdToSessionId(GetCurrentProcessId(), &session), "Windows could not identify this desktop session.");
+    return session;
+}
+
 std::wstring processPath(DWORD id) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
     if (!process) return {};
@@ -58,7 +69,7 @@ BOOL CALLBACK collectWindow(HWND window, LPARAM data) {
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     if (!result.processes.count(pid) || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)
-        || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+        || (GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return TRUE;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
     result.handles.push_back(window);
@@ -67,13 +78,14 @@ BOOL CALLBACK collectWindow(HWND window, LPARAM data) {
 
 AppWindows inspect(const std::wstring& executable) {
     AppWindows result;
+    const DWORD session = currentSession();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     require(snapshot != INVALID_HANDLE_VALUE, "Windows could not enumerate running applications.");
     PROCESSENTRY32W process{ sizeof(process) };
     const auto filename = executable.substr(executable.find_last_of(L'\\') + 1);
     if (Process32FirstW(snapshot, &process)) {
         do {
-            if (!samePath(process.szExeFile, filename)) continue;
+            if (!samePath(process.szExeFile, filename) || !inSession(process.th32ProcessID, session)) continue;
             const auto runningPath = processPath(process.th32ProcessID);
             if (runningPath.empty()) result.inaccessible = true;
             else if (samePath(runningPath, executable)) result.processes.insert(process.th32ProcessID);
@@ -88,6 +100,19 @@ struct Display {
     HMONITOR monitor;
     MONITORINFOEXW info;
 };
+
+std::wstring monitorId(const wchar_t* display) {
+    std::wstring id;
+    for (DWORD index = 0; ; ++index) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(display, index, &device, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE) || !device.DeviceID[0]) continue;
+        if (!id.empty()) return {}; // One desktop source may drive several cloned monitors.
+        id = std::wstring(L"monitor:") + device.DeviceID;
+    }
+    return id;
+}
 
 BOOL CALLBACK collectDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
     Display display{ monitor, {} };
@@ -104,8 +129,12 @@ std::vector<Display> displays() {
 }
 
 Display findDisplay(const std::wstring& id) {
+    if (id.rfind(L"\\\\.\\DISPLAY", 0) == 0) {
+        throw std::runtime_error("Reselect the saved display in workspace settings to use its stable monitor ID.");
+    }
     for (const auto& entry : displays()) {
-        if (id == entry.info.szDevice || (id == L"primary" && (entry.info.dwFlags & MONITORINFOF_PRIMARY))) return entry;
+        if ((id == L"primary" && (entry.info.dwFlags & MONITORINFOF_PRIMARY))
+            || (!id.empty() && id != L"primary" && samePath(id, monitorId(entry.info.szDevice)))) return entry;
     }
     throw std::runtime_error("The selected display is not connected. Update the workspace display selection.");
 }
@@ -122,18 +151,52 @@ RECT layoutRect(RECT rect, const std::wstring& layout) {
     return rect;
 }
 
+RECT visibleBounds(HWND window, const RECT& frame) {
+    RECT visible{};
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible)))
+        && visible.right > visible.left && visible.bottom > visible.top) return visible;
+    return frame;
+}
+
 bool moveWindow(HWND window, const RECT& target) {
+    RECT frame{};
+    if (!GetWindowRect(window, &frame)) return false;
+    const RECT visible = visibleBounds(window, frame);
+    const RECT adjusted{ target.left + frame.left - visible.left, target.top + frame.top - visible.top,
+        target.right + frame.right - visible.right, target.bottom + frame.bottom - visible.bottom };
     const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-    return SetWindowPos(window, nullptr, target.left, target.top, target.right - target.left, target.bottom - target.top, flags) != FALSE;
+    return SetWindowPos(window, nullptr, adjusted.left, adjusted.top, adjusted.right - adjusted.left,
+        adjusted.bottom - adjusted.top, flags) != FALSE;
+}
+
+HWND ownedWindow(const std::wstring& executable, const wchar_t* id) {
+    size_t consumed = 0;
+    const auto window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(std::stoull(id, &consumed)));
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    require(consumed == wcslen(id) && pid != 0 && inSession(pid, currentSession()) && IsWindowVisible(window)
+        && samePath(processPath(pid), executable), "The application window is no longer available.");
+    return window;
+}
+
+void restoreWindow(HWND window, bool restoreMaximized) {
+    const auto needsRestore = [window, restoreMaximized] { return IsIconic(window) || (restoreMaximized && IsZoomed(window)); };
+    if (!needsRestore()) return;
+    ShowWindowAsync(window, SW_RESTORE);
+    for (int check = 0; check < 10 && needsRestore(); ++check) Sleep(50);
+    require(!needsRestore(), "Windows could not restore the application window.");
+}
+
+void activate(const std::wstring& executable, const wchar_t* id) {
+    const HWND window = ownedWindow(executable, id);
+    restoreWindow(window, false);
+    std::cout << ((GetForegroundWindow() == window || SetForegroundWindow(window)) ? "foreground" : "visible");
 }
 
 void place(const std::wstring& executable, const wchar_t* id, const wchar_t* display, const wchar_t* layout) {
-    const auto window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(std::stoull(id)));
-    DWORD pid = 0;
-    GetWindowThreadProcessId(window, &pid);
-    require(pid != 0 && samePath(processPath(pid), executable), "The application window is no longer available.");
+    const HWND window = ownedWindow(executable, id);
     const RECT target = layoutRect(findDisplay(display).info.rcWork, layout);
-    if (IsIconic(window) || IsZoomed(window)) ShowWindowAsync(window, SW_RESTORE);
+    restoreWindow(window, true);
     require(moveWindow(window, target),
         "Windows rejected the move. Check the application's permissions or window mode.");
     // A cross-DPI move can be followed by a resize requested by the application.
@@ -141,8 +204,12 @@ void place(const std::wstring& executable, const wchar_t* id, const wchar_t* dis
     RECT current{};
     for (int check = 0; check < 12; ++check) {
         Sleep(60);
-        if (GetWindowRect(window, &current) && std::abs(current.left - target.left) <= 2 && std::abs(current.top - target.top) <= 2
-            && std::abs(current.right - target.right) <= 2 && std::abs(current.bottom - target.bottom) <= 2) return;
+        RECT frame{};
+        if (GetWindowRect(window, &frame)) {
+            current = visibleBounds(window, frame);
+            if (std::abs(current.left - target.left) <= 2 && std::abs(current.top - target.top) <= 2
+                && std::abs(current.right - target.right) <= 2 && std::abs(current.bottom - target.bottom) <= 2) return;
+        }
         if (check == 5) moveWindow(window, target);
     }
     throw runtime_error("The window did not reach the requested bounds (requested " + std::to_string(target.right - target.left) + " x "
@@ -213,7 +280,8 @@ int wmain(int argc, wchar_t** argv) {
             for (const auto& entry : displays()) {
                 const auto& info = entry.info;
                 std::wcout << info.szDevice << L'\t' << (info.dwFlags & MONITORINFOF_PRIMARY) << L'\t'
-                    << info.rcMonitor.right - info.rcMonitor.left << L'\t' << info.rcMonitor.bottom - info.rcMonitor.top << L'\n';
+                    << info.rcMonitor.right - info.rcMonitor.left << L'\t' << info.rcMonitor.bottom - info.rcMonitor.top
+                    << L'\t' << monitorId(info.szDevice) << L'\n';
             }
         } else if (command == L"check-drive" && argc == 3) {
             const std::wstring path = argv[2];
@@ -224,7 +292,8 @@ int wmain(int argc, wchar_t** argv) {
             const auto result = inspect(argv[2]);
             std::cout << (!result.processes.empty() ? 1 : result.inaccessible ? 2 : 0) << '\n';
             for (HWND window : result.handles) std::cout << reinterpret_cast<UINT_PTR>(window) << '\n';
-        } else if (command == L"place" && argc == 6) place(argv[2], argv[3], argv[4], argv[5]);
+        } else if (command == L"activate" && argc == 4) activate(argv[2], argv[3]);
+        else if (command == L"place" && argc == 6) place(argv[2], argv[3], argv[4], argv[5]);
         else if (command == L"volume" && argc == 3) volume(argv[2]);
         else if (command == L"read-volume" && argc == 2) volume(nullptr);
         else if ((command == L"brightness" && argc == 4) || (command == L"read-brightness" && argc == 3)) {

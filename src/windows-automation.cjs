@@ -28,14 +28,18 @@ function createWindowsAutomation(helperPath, expectedDigest) {
     checkDrive: (path) => run(helperPath, ['check-drive', path]),
     async listDisplays() {
       const output = await run(helperPath, ['displays']);
-      return output ? output.split(/\r?\n/u).map((entry) => {
-        const [id, primary, width, height] = entry.split('\t');
-        return { id, label: `${id.split('DISPLAY').join('Display ').slice(4)} (${width} × ${height}${primary === '1' ? ', primary' : ''})` };
+      return output ? output.split(/\r?\n/u).flatMap((entry) => {
+        const [name, primary, width, height, id] = entry.split('\t');
+        const number = name.split('DISPLAY').at(-1);
+        return id ? [{ id, label: `Display ${number} (${width} × ${height}${primary === '1' ? ', primary' : ''})` }] : [];
       }) : [];
     },
     async inspectApplication(application) {
       const [running, ...windows] = (await run(helperPath, ['inspect', application])).split(/\r?\n/u);
       return { running: running === '1', inaccessible: running === '2', windows };
+    },
+    async activateWindow(application, handle) {
+      return (await run(helperPath, ['activate', application, handle])) === 'foreground';
     },
     placeWindow: (application, handle, rule) => run(helperPath, ['place', application, handle, rule.display, rule.layout]),
     setVolume: (level) => run(helperPath, ['volume', String(level)]),

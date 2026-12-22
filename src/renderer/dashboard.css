@@ -696,6 +696,12 @@ dialog::backdrop {
   width: 26px;
   height: 26px;
 }
+.app-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .editor-actions .text-danger {
   margin-right: auto;
 }

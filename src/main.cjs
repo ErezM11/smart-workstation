@@ -59,10 +59,8 @@ let suspended = false;
 let quitting = false;
 let launching = false;
 let changes = Promise.resolve();
-const chosenApplications = new Map();
-const chosenFolders = new Map();
+let workspaceEdit;
 let choosing = false;
-let profileEpoch = 0;
 
 function cameraAvailable() {
   return Boolean(window?.isVisible() && !window.isMinimized() && !locked && !suspended && !quitting);
@@ -78,12 +76,12 @@ function clearCapture() {
 }
 
 function revokeCapture() {
-  if (capture && !capture.revoked) capture.revoked = performance.now();
+  if (capture && !capture.revoked) capture.revoked = performance.now() + 1_250;
 }
 
 function monitorCapture() {
   const now = performance.now();
-  if (now < capture.deadline && now - capture.heartbeat < 4_000 && (!capture.revoked || now - capture.revoked < 1_250)) return;
+  if (now < capture.deadline && now - capture.heartbeat < 4_000 && (!capture.revoked || now < capture.revoked)) return;
   clearCapture();
   if (!window.webContents.isDestroyed()) window.webContents.forcefullyCrashRenderer();
 }
@@ -133,7 +131,7 @@ function handle(channel, action) {
     if (event.sender !== window?.webContents || event.senderFrame?.url !== dashboardUrl || event.senderFrame.parent !== null) {
       throw new Error('Unexpected renderer.');
     }
-    if (!['state', 'end-capture'].includes(channel) && !cameraAvailable()) throw new Error('Open Smart Workstation to perform this action.');
+    if (!['state', 'end-capture', 'end-workspace-edit'].includes(channel) && !cameraAvailable()) throw new Error('Open Smart Workstation to perform this action.');
     return action(...args);
   });
 }
@@ -162,9 +160,7 @@ function activeProfile(id) {
 
 function activateProfile(id, matched) {
   revokeCapture();
-  profileEpoch += 1;
-  chosenApplications.clear();
-  chosenFolders.clear();
+  workspaceEdit = undefined;
   startupPending = false;
   activeProfileId = id;
   recognized = matched;
@@ -175,10 +171,17 @@ function identity(path, folder) {
   return targetIdentity(path, folder, automation.checkDrive);
 }
 
-async function pick(options, grants, folder = false, validate = () => true) {
+function activeEdit(id) {
+  if (!workspaceEdit || workspaceEdit.id !== id || workspaceEdit.profileId !== activeProfileId) {
+    throw new Error('Reopen the workspace editor to choose files.');
+  }
+  return workspaceEdit;
+}
+
+async function pick(id, options, folder = false, validate = () => true) {
   if (choosing) throw new Error('Finish the open file picker first.');
-  const id = activeProfile(activeProfileId).id;
-  const epoch = profileEpoch;
+  const edit = activeEdit(id);
+  const grants = folder ? edit.folders : edit.applications;
   choosing = true;
   try {
     const { canceled, filePaths } = await dialog.showOpenDialog(window, options);
@@ -186,21 +189,15 @@ async function pick(options, grants, folder = false, validate = () => true) {
     if (filePaths.length > 20) throw new Error('Choose up to 20 paths at a time.');
     if (!filePaths.every(validate)) throw new Error('Choose an installed VS Code executable.');
     const fingerprints = await Promise.all(filePaths.map((path) => identity(path, folder)));
-    activeProfile(id);
-    if (epoch !== profileEpoch) throw new Error('The active profile changed while choosing paths.');
-    const expires = performance.now() + 300_000;
+    activeEdit(id);
     for (const [index, path] of filePaths.entries()) {
       if (grants.size >= 100) grants.delete(grants.keys().next().value);
-      grants.set(pathKey(path), { fingerprint: fingerprints[index], expires });
+      grants.set(pathKey(path), fingerprints[index]);
     }
     return filePaths;
   } finally {
     choosing = false;
   }
-}
-
-function availableGrants(grants) {
-  return [...grants].filter(([, grant]) => grant.expires > performance.now());
 }
 
 const executablePaths = (workspace) => [
@@ -219,10 +216,15 @@ function scopedApprovals(profile, applications = [], folders = []) {
 async function reviewLaunch(profile, workspace) {
   const candidates = [];
   const known = { applications: new Map(), folders: new Map() };
+  const missing = new Set();
   const paths = [...new Set(executablePaths(workspace))].map((path) => ({ type: 'applications', path }));
   paths.push(...projectPaths(workspace).map((path) => ({ type: 'folders', path })));
-  const results = await Promise.all(paths.map(async ({ type, path }) => ({ type, path,
-    fingerprint: await identity(path, type === 'folders').catch(() => undefined) })));
+  const results = await Promise.all(paths.map(async ({ type, path }) => {
+    const fingerprint = await identity(path, type === 'folders').catch((error) => {
+      if (error.code === 'ENOENT') missing.add(pathKey(path));
+    });
+    return { type, path, fingerprint };
+  }));
   for (const { type, path, fingerprint } of results) {
     if (!fingerprint) continue;
     if (profile.approvals?.[type]?.[pathKey(path)] === fingerprint) known[type].set(pathKey(path), fingerprint);
@@ -243,9 +245,14 @@ async function reviewLaunch(profile, workspace) {
     }
   }
   if (!activeProfile(profile.id).workspaces.includes(workspace)) throw new Error('This workspace changed. Open it again to use the updated settings.');
-  return async (path, folder = false) => {
-    const expected = known[folder ? 'folders' : 'applications'].get(pathKey(path));
-    if (!expected || expected !== await identity(path, folder).catch(() => undefined)) {
+  return async (path, folder = false, recheck = true) => {
+    const key = pathKey(path);
+    if (missing.has(key)) {
+      throw new Error(folder ? 'This project folder moved or no longer exists. Choose its current location in the workspace editor.'
+        : 'This executable moved or no longer exists. Select its current location in the workspace editor.');
+    }
+    const expected = known[folder ? 'folders' : 'applications'].get(key);
+    if (!expected || (recheck && expected !== await identity(path, folder).catch(() => undefined))) {
       throw new Error('This path is unavailable, has changed, or needs approval.');
     }
   };
@@ -276,6 +283,7 @@ function registerSettings() {
     });
     if (result.response !== 1) return false;
     activeProfile(id);
+    await store.removeRecoveryArchives();
     await persistProfiles(profiles.filter((profile) => profile.id !== id));
     activateProfile(undefined, false);
     return true;
@@ -295,33 +303,39 @@ function registerSettings() {
     return startup.set(enabled);
   }));
   handle('list-displays', automation.listDisplays);
-  handle('choose-applications', () => pick({
-      title: 'Choose Windows applications', properties: ['openFile', 'multiSelections'], filters: [{ name: 'Applications', extensions: ['exe'] }],
-    }, chosenApplications));
-  handle('choose-code', async () => {
-    const [path] = await pick({
+  handle('begin-workspace-edit', (profileId) => {
+    activeProfile(profileId);
+    workspaceEdit = { id: randomUUID(), profileId, applications: new Map(), folders: new Map() };
+    return workspaceEdit.id;
+  });
+  handle('end-workspace-edit', (id) => {
+    if (workspaceEdit?.id === id) workspaceEdit = undefined;
+  });
+  handle('choose-applications', (id, single) => pick(id, {
+    title: single === true ? 'Choose a replacement application' : 'Choose Windows applications',
+    properties: single === true ? ['openFile'] : ['openFile', 'multiSelections'],
+    filters: [{ name: 'Applications', extensions: ['exe'] }],
+  }));
+  handle('choose-code', async (id) => {
+    const [path] = await pick(id, {
       title: 'Choose Code.exe or Code - Insiders.exe', properties: ['openFile'], filters: [{ name: 'Executables', extensions: ['exe'] }],
-    }, chosenApplications, false, isCode);
+    }, false, isCode);
     if (!path) return null;
     return path;
   });
-  handle('choose-project-folders', () => pick({ title: 'Choose VS Code project folders', properties: ['openDirectory', 'multiSelections'] }, chosenFolders, true));
-  handle('save-workspace', (profileId, input) => serializeChange(() => {
+  handle('choose-project-folders', (id) => pick(id, { title: 'Choose VS Code project folders', properties: ['openDirectory', 'multiSelections'] }, true));
+  handle('save-workspace', (profileId, input, id) => serializeChange(() => {
     const profile = activeProfile(profileId);
-    const applications = availableGrants(chosenApplications);
-    const folders = availableGrants(chosenFolders);
-    const next = saveWorkspace(profile, input, [...applications.map(([path]) => path), ...profile.workspaces.flatMap(executablePaths)],
-      [...folders.map(([path]) => path), ...profile.workspaces.flatMap(projectPaths)]);
+    const { applications, folders } = activeEdit(id);
+    const next = saveWorkspace(profile, input, [...applications.keys(), ...profile.workspaces.flatMap(executablePaths)],
+      [...folders.keys(), ...profile.workspaces.flatMap(projectPaths)]);
     const saved = next.workspaces.find((workspace) => workspace.id === input?.id) ?? next.workspaces.at(-1);
     const usedApplications = new Set(executablePaths(saved).map(pathKey));
     const usedFolders = new Set(projectPaths(saved).map(pathKey));
     next.approvals = scopedApprovals(next,
-      applications.filter(([path]) => usedApplications.has(path)).map(([path, grant]) => [path, grant.fingerprint]),
-      folders.filter(([path]) => usedFolders.has(path)).map(([path, grant]) => [path, grant.fingerprint]));
-    return updateProfile(next).then(() => {
-      chosenApplications.clear();
-      chosenFolders.clear();
-    });
+      [...applications].filter(([path]) => usedApplications.has(path)),
+      [...folders].filter(([path]) => usedFolders.has(path)));
+    return updateProfile(next);
   }));
   handle('delete-workspace', (profileId, id) => serializeChange(async () => {
     const profile = activeProfile(profileId);
@@ -341,7 +355,8 @@ function registerSettings() {
         ...automation, openWebsite: (url) => shell.openExternal(url),
         verifyFolder: (path) => verify(path, true),
         async launch(path, args) { await verify(path); return launchApplication(path, args); },
-        async inspectApplication(path) { await verify(path); return automation.inspectApplication(path); },
+        async inspectApplication(path) { await verify(path, false, false); return automation.inspectApplication(path); },
+        async activateWindow(path, handle) { await verify(path); return automation.activateWindow(path, handle); },
         async placeWindow(path, handle, rule) { await verify(path); return automation.placeWindow(path, handle, rule); },
       });
     } finally {
@@ -411,6 +426,8 @@ function registerRecognition() {
       buttons: ['Keep face profile', 'Delete face profile'], cancelId: 0, defaultId: 0,
     });
     if (result.response !== 1) return false;
+    activeProfile(profileId);
+    await store.removeRecoveryArchives();
     await updateProfile({ ...profile, samples: undefined, ciphertext: undefined, faceError: undefined, automaticRecognition: false });
     return true;
   }));
@@ -419,14 +436,36 @@ function registerRecognition() {
 async function loadLocalData() {
   const userData = app.getPath('userData');
   store = profileStore(join(userData, 'profile.json'), join(userData, 'settings.json'), safeStorage);
-  profiles = await store.load();
+  try {
+    profiles = await store.load();
+  } catch {
+    const backup = await store.loadBackup().catch(() => undefined);
+    const readable = backup ? [] : await store.loadReadableProfiles().catch(() => []);
+    const choices = ['Close'];
+    if (backup) choices.push('Restore backup');
+    else if (readable.length) choices.push('Recover readable profiles');
+    choices.push('Start fresh');
+    const { response } = await dialog.showMessageBox({
+      type: 'warning', title: 'Smart Workstation', message: 'Your local profiles could not be opened.',
+      detail: 'Close the app to retry later, or continue with recovery. Recovery saves an encrypted copy of the original files in the app data folder.',
+      buttons: choices,
+      defaultId: 0, cancelId: 0,
+    });
+    if (response === 0) return false;
+    profiles = await store.recover(choices[response] === 'Start fresh' ? [newProfile()] : backup ?? readable);
+    return true;
+  }
   startupPending = profiles.some((profile) => profile.samples && profile.automaticRecognition);
+  return true;
 }
 
 async function start() {
   if (process.platform !== 'win32') throw new Error('Smart Workstation targets Windows.');
   await automation.verifyHelper();
-  await loadLocalData();
+  if (!await loadLocalData()) {
+    app.quit();
+    return;
+  }
   const localSession = session.fromPartition('workstation');
   localSession.protocol.handle('workstation', serveAsset);
   await localSession.setProxy({ mode: 'direct' });
@@ -470,6 +509,7 @@ async function start() {
   window.webContents.on('will-attach-webview', (event) => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('render-process-gone', () => {
+    workspaceEdit = undefined;
     clearCapture();
     startupPending = false;
     if (!quitting && window.isVisible() && !window.isMinimized()) window.webContents.reload();
